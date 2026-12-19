@@ -16,19 +16,28 @@ The eye tracks the global mouse cursor anywhere on the screen (Cursor Hook), doe
 saccades + micro-saccades, blinks, breathes its pupil, and goes into OVERDRIVE when the
 cursor gets close to the pupil.
 
-Controls:
+Controls (window mode):
   Esc          quit
   Space / LMB  blink
   F11 / F      borderless fullscreen
   [  ]         smaller / bigger glyphs (more / fewer cells)
   Q            render quality (scene supersampling 0.75x / 1x / 1.5x / 2x)
   G            glitch burst
+
+Live Desktop Wallpaper mode (--wallpaper):
+  Ctrl+Alt+B   blink
+  Ctrl+Alt+G   glitch burst
+  Ctrl+Alt+P   pause / resume
+  Ctrl+Alt+Q   exit wallpaper cleanly (or use system tray icon / --stop)
 """
+import argparse
 import ctypes
 import math
 import os
+import queue
 import random
 import sys
+import threading
 import time
 
 import numpy as np
@@ -36,7 +45,7 @@ import pygame
 import moderngl
 
 # --------------------------------------------------------------------------------------
-# Win32 helpers (DPI awareness, global cursor, window rect, fullscreen)
+# Win32 helpers (DPI awareness, global cursor, window rect, fullscreen, live wallpaper)
 # --------------------------------------------------------------------------------------
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -47,6 +56,7 @@ except Exception:
         pass
 
 user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
 
 
 class POINT(ctypes.Structure):
@@ -58,6 +68,19 @@ class RECT(ctypes.Structure):
                 ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("message", ctypes.c_uint),
+        ("wParam", ctypes.c_size_t),
+        ("lParam", ctypes.c_ssize_t),
+        ("time", ctypes.c_ulong),
+        ("pt", POINT),
+    ]
+
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
 user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
 user32.GetWindowLongW.restype = ctypes.c_long
 user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
@@ -66,6 +89,46 @@ user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, 
 user32.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(RECT)]
 user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(RECT)]
 user32.ClientToScreen.argtypes = [ctypes.c_void_p, ctypes.POINTER(POINT)]
+user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+user32.FindWindowW.restype = ctypes.c_void_p
+user32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p]
+user32.FindWindowExW.restype = ctypes.c_void_p
+user32.SetParent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.SetParent.restype = ctypes.c_void_p
+user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+user32.SetLayeredWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_ubyte, ctypes.c_uint32]
+user32.SendMessageTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t,
+                                       ctypes.c_ssize_t, ctypes.c_uint, ctypes.c_uint,
+                                       ctypes.POINTER(ctypes.c_ulong)]
+user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_ssize_t]
+user32.SystemParametersInfoW.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_uint]
+user32.RegisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+user32.UnregisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int]
+user32.GetMessageW.argtypes = [ctypes.POINTER(MSG), ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+user32.PostThreadMessageW.argtypes = [ctypes.c_ulong, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_wchar_p]
+kernel32.CreateEventW.restype = ctypes.c_void_p
+kernel32.OpenEventW.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_wchar_p]
+kernel32.OpenEventW.restype = ctypes.c_void_p
+kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+kernel32.CreateMutexW.restype = ctypes.c_void_p
+kernel32.GetLastError.restype = ctypes.c_ulong
+kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+kernel32.GetCurrentThreadId.restype = ctypes.c_ulong
+
+STOP_EVENT_NAME = "Local\\CrimsonEyeSingleStopEvent"
+MUTEX_NAME = "Local\\CrimsonEyeSingleMutex"
+
+
+def signal_stop_wallpaper(event_name=STOP_EVENT_NAME):
+    ev = kernel32.OpenEventW(0x0002, False, event_name)  # EVENT_MODIFY_STATE
+    if ev:
+        kernel32.SetEvent(ev)
+        kernel32.CloseHandle(ev)
+        return True
+    return False
 
 
 def cursor_pos():
@@ -119,6 +182,213 @@ class Fullscreen:
             user32.SetWindowPos(h, None, x, y, w, hh,
                                 self.SWP_FRAMECHANGED | self.SWP_SHOWWINDOW | self.SWP_NOZORDER)
             self.on = False
+
+
+class DesktopWallpaper:
+    """Embeds an OpenGL window behind Windows desktop icons (Win10 & Win11 24H2/25H2)."""
+    GWL_STYLE = -16
+    GWL_EXSTYLE = -20
+    WS_OVERLAPPEDWINDOW = 0x00CF0000
+    WS_POPUP = 0x80000000
+    WS_CHILD = 0x40000000
+    WS_VISIBLE = 0x10000000
+    WS_CLIPSIBLINGS = 0x04000000
+    WS_EX_APPWINDOW = 0x00040000
+    WS_EX_LAYERED = 0x00080000
+    WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_NOACTIVATE = 0x08000000
+    LWA_ALPHA = 0x00000002
+    SWP_FRAMECHANGED = 0x0020
+    SWP_NOACTIVATE = 0x0010
+    SWP_SHOWWINDOW = 0x0040
+    SWP_NOZORDER = 0x0004
+    SPI_GETDESKWALLPAPER = 0x0073
+    SPI_SETDESKWALLPAPER = 0x0014
+    SPIF_SENDCHANGE = 0x0002
+
+    def __init__(self, hwnd, all_monitors=False):
+        self.hwnd = hwnd
+        self.all_monitors = all_monitors
+        self.attached = False
+        self.parent = None
+        self.insert_after = None
+        self.orig_wallpaper = self._get_wallpaper()
+
+    def _get_wallpaper(self):
+        buf = ctypes.create_unicode_buffer(520)
+        if user32.SystemParametersInfoW(self.SPI_GETDESKWALLPAPER, 520, buf, 0):
+            return buf.value
+        return ""
+
+    def _find_host(self):
+        progman = user32.FindWindowW("Progman", None)
+        if not progman:
+            return None, None
+        res = ctypes.c_ulong()
+        user32.SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, 0x0, 1000, ctypes.byref(res))
+        user32.SendMessageTimeoutW(progman, 0x052C, 0, 0, 0x0, 1000, ctypes.byref(res))
+
+        defview_host = ctypes.c_void_p(0)
+        defview = ctypes.c_void_p(0)
+
+        def cb(hwnd, _):
+            sdv = user32.FindWindowExW(hwnd, None, "SHELLDLL_DefView", None)
+            if sdv:
+                defview_host.value = hwnd
+                defview.value = sdv
+                return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(cb), 0)
+
+        if defview_host.value:
+            sibling = user32.FindWindowExW(None, defview_host.value, "WorkerW", None)
+            if sibling:
+                return sibling, None
+
+        if defview_host.value == progman and defview.value:
+            return progman, defview.value
+
+        child_w = user32.FindWindowExW(progman, None, "WorkerW", None)
+        if child_w:
+            return child_w, None
+        return progman, None
+
+    def _target_rect(self):
+        if self.all_monitors:
+            w = user32.GetSystemMetrics(78)
+            h = user32.GetSystemMetrics(79)
+            return 0, 0, w, h
+        sw = user32.GetSystemMetrics(0)
+        sh = user32.GetSystemMetrics(1)
+        vx = user32.GetSystemMetrics(76)
+        vy = user32.GetSystemMetrics(77)
+        return -vx, -vy, sw, sh
+
+    def attach(self):
+        parent, insert_after = self._find_host()
+        if not parent:
+            return False
+        self.parent = parent
+        self.insert_after = insert_after
+        h = self.hwnd
+
+        style = user32.GetWindowLongW(h, self.GWL_STYLE) & 0xFFFFFFFF
+        style = (style & ~(self.WS_OVERLAPPEDWINDOW | self.WS_POPUP)) | self.WS_CHILD | self.WS_VISIBLE | self.WS_CLIPSIBLINGS
+        user32.SetWindowLongW(h, self.GWL_STYLE, s32(style))
+
+        ex = user32.GetWindowLongW(h, self.GWL_EXSTYLE) & 0xFFFFFFFF
+        ex = (ex & ~self.WS_EX_APPWINDOW) | self.WS_EX_TOOLWINDOW | self.WS_EX_NOACTIVATE
+        if insert_after:
+            ex |= self.WS_EX_LAYERED
+        user32.SetWindowLongW(h, self.GWL_EXSTYLE, s32(ex))
+        user32.SetParent(h, parent)
+        if insert_after:
+            user32.SetLayeredWindowAttributes(h, 0, 255, self.LWA_ALPHA)
+        self.sync_rect()
+        self.attached = True
+        return True
+
+    def sync_rect(self):
+        if not self.parent:
+            return
+        x, y, w, h = self._target_rect()
+        flags = self.SWP_FRAMECHANGED | self.SWP_NOACTIVATE | self.SWP_SHOWWINDOW
+        if self.insert_after:
+            user32.SetWindowPos(self.hwnd, self.insert_after, x, y, w, h, flags)
+        else:
+            user32.SetWindowPos(self.hwnd, None, x, y, w, h, flags | self.SWP_NOZORDER)
+
+    def detach(self):
+        if not self.attached:
+            return
+        user32.ShowWindow(self.hwnd, 0)
+        user32.SetParent(self.hwnd, None)
+        self.attached = False
+        if self.orig_wallpaper:
+            user32.SystemParametersInfoW(
+                self.SPI_SETDESKWALLPAPER, 0, self.orig_wallpaper, self.SPIF_SENDCHANGE)
+
+
+class GlobalHotkeys:
+    """Official Win32 RegisterHotKey listener for wallpaper mode (no keyboard hooks)."""
+    MOD_ALT = 0x0001
+    MOD_CONTROL = 0x0002
+    MOD_NOREPEAT = 0x4000
+    WM_HOTKEY = 0x0312
+    WM_QUIT = 0x0012
+
+    BINDINGS = [
+        (1, ord("B"), "blink"),
+        (2, ord("G"), "glitch"),
+        (3, ord("P"), "pause"),
+        (4, ord("Q"), "quit"),
+    ]
+
+    def __init__(self, cmd_queue):
+        self.q = cmd_queue
+        self.tid = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        if self.tid:
+            user32.PostThreadMessageW(self.tid, self.WM_QUIT, 0, 0)
+
+    def _run(self):
+        self.tid = kernel32.GetCurrentThreadId()
+        mods = self.MOD_CONTROL | self.MOD_ALT | self.MOD_NOREPEAT
+        id_map = {}
+        for hid, vk, name in self.BINDINGS:
+            if user32.RegisterHotKey(None, hid, mods, vk):
+                id_map[hid] = name
+        msg = MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == self.WM_HOTKEY:
+                act = id_map.get(int(msg.wParam))
+                if act:
+                    self.q.put(act)
+        for hid in id_map:
+            user32.UnregisterHotKey(None, hid)
+
+
+def make_tray_icon_image():
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (10, 0, 4, 255))
+    d = ImageDraw.Draw(img)
+    d.ellipse((4, 16, 60, 48), fill=(215, 18, 40, 255))
+    d.ellipse((20, 20, 44, 44), fill=(250, 238, 238, 255), outline=(140, 8, 22, 255), width=2)
+    d.ellipse((26, 26, 38, 38), fill=(8, 0, 2, 255))
+    d.ellipse((27, 26, 31, 30), fill=(255, 255, 255, 255))
+    return img
+
+
+def start_tray(cmd_queue, state):
+    try:
+        import pystray
+    except Exception:
+        return None
+    try:
+        icon_img = make_tray_icon_image()
+    except Exception:
+        return None
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Blink  [Ctrl+Alt+B]", lambda ic, it: cmd_queue.put("blink")),
+        pystray.MenuItem("Glitch Burst  [Ctrl+Alt+G]", lambda ic, it: cmd_queue.put("glitch")),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            "Pause Rendering  [Ctrl+Alt+P]",
+            lambda ic, it: cmd_queue.put("pause"),
+            checked=lambda it: state["paused"],
+        ),
+        pystray.MenuItem("Exit Wallpaper  [Ctrl+Alt+Q]", lambda ic, it: cmd_queue.put("quit")),
+    )
+    icon = pystray.Icon("crimson_eye_single", icon_img, "Eye - Crimson (Live Wallpaper)", menu)
+    threading.Thread(target=icon.run, daemon=True).start()
+    return icon
 
 
 # --------------------------------------------------------------------------------------
@@ -658,22 +928,59 @@ RED, DIM, RST = "\x1b[38;5;196m", "\x1b[38;5;250m", "\x1b[0m"
 
 
 class App:
-    def __init__(self):
-        os.system("")  # enable ANSI on Windows consoles
+    def __init__(self, wallpaper=False, all_monitors=False, start_fullscreen=False,
+                 target_fps=60, quality_idx=1):
+        self.has_console = sys.stdout is not None and hasattr(sys.stdout, "write")
+        if self.has_console and not wallpaper:
+            os.system("")  # enable ANSI on Windows consoles
+        self.wallpaper_mode = wallpaper
+        self.target_fps = max(15, int(target_fps))
+        self.cmd_q = queue.Queue()
+        self.stop_event = None
+        self.mutex = None
+        self.hotkeys = None
+        self.tray = None
+        self.state = {"paused": False}
+
+        if wallpaper:
+            self.mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+            if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+                if self.has_console:
+                    print("[WALLPAPER] Already running. Use --stop to stop the active wallpaper.")
+                sys.exit(0)
+            self.stop_event = kernel32.CreateEventW(None, True, False, STOP_EVENT_NAME)
+
         pygame.init()
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
         self.cell_idx = 3
         cw, ch = CELL_SIZES[self.cell_idx]
-        self.size = (168 * cw, 74 * ch)
+        if wallpaper:
+            sw = user32.GetSystemMetrics(78 if all_monitors else 0)
+            sh = user32.GetSystemMetrics(79 if all_monitors else 1)
+            self.size = (sw, sh)
+            flags = pygame.OPENGL | pygame.DOUBLEBUF | pygame.NOFRAME
+        else:
+            self.size = (168 * cw, 74 * ch)
+            flags = pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE
         pygame.display.set_caption("Eye - Crimson")
         try:
-            pygame.display.set_mode(self.size, pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE, vsync=1)
+            pygame.display.set_mode(self.size, flags, vsync=1)
         except Exception:
-            pygame.display.set_mode(self.size, pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE)
+            pygame.display.set_mode(self.size, flags)
         self.hwnd = pygame.display.get_wm_info()["window"]
         self.fs = Fullscreen(self.hwnd)
+        self.wp = DesktopWallpaper(self.hwnd, all_monitors=all_monitors) if wallpaper else None
+        if self.wp:
+            if not self.wp.attach() and self.has_console:
+                print("[WALLPAPER] Warning: could not attach to desktop host; running borderless.")
+            self.hotkeys = GlobalHotkeys(self.cmd_q)
+            self.hotkeys.start()
+            self.tray = start_tray(self.cmd_q, self.state)
+        elif start_fullscreen:
+            self.fs.toggle()
+
         self.ctx = moderngl.create_context()
         self.screen_h = user32.GetSystemMetrics(1)
 
@@ -685,11 +992,12 @@ class App:
         self.v_cell = self.ctx.vertex_array(self.p_cell, [(quad, "2f", "in_pos")])
         self.v_final = self.ctx.vertex_array(self.p_final, [(quad, "2f", "in_pos")])
 
-        self.q_idx = 1
+        self.q_idx = max(0, min(len(QUALITY) - 1, quality_idx))
         self.res_key = None
         self.atlas_key = None
         self.brain = EyeBrain()
         self.start = time.perf_counter()
+        self.paused = False
 
     # ---------------------------------------------------------------- resources
     def ensure_atlas(self):
@@ -738,10 +1046,13 @@ class App:
         self.print_header()
 
     def print_header(self):
+        if not self.has_console:
+            return
         cols, rows = self.grid
+        mode = "Live Desktop Wallpaper" if self.wallpaper_mode else "Window"
         sys.stdout.write("\r\x1b[2K")
         print(f"{RED}[ENGINE]{RST} Eye - Crimson :: 3D Spherical Ink ASCII ({cols * rows:,} glyphs)  "
-              f"{DIM}[{cols}x{rows}, scene {self.scene_size[0]}x{self.scene_size[1]}]{RST}")
+              f"{DIM}[{cols}x{rows}, scene {self.scene_size[0]}x{self.scene_size[1]}, {mode}]{RST}")
         print(f"[SHADER] Gothic 3-Tone Xerox Ramp  |  {self.refresh:.1f} FPS  |  Cursor Hook: ON  "
               f"{DIM}| GPU: {self.ctx.info.get('GL_RENDERER', '?')}{RST}")
 
@@ -762,127 +1073,194 @@ class App:
         except Exception:
             self.refresh = 60.0
         self.ensure_atlas()
+        clock = pygame.time.Clock()
         last = time.perf_counter()
         hud_t = 0.0
         fps_acc, fps_n, fps = 0.0, 0, 60.0
         running = True
-        while running:
-            now = time.perf_counter()
-            dt = min(0.05, max(1e-4, now - last))
-            last = now
-            for e in pygame.event.get():
-                if e.type == pygame.QUIT:
+        try:
+            while running:
+                now = time.perf_counter()
+                dt = min(0.05, max(1e-4, now - last))
+                last = now
+
+                if self.stop_event and kernel32.WaitForSingleObject(self.stop_event, 0) == 0:
                     running = False
-                elif e.type == pygame.KEYDOWN:
-                    if e.key == pygame.K_ESCAPE:
-                        if self.fs.on:
-                            self.fs.toggle()
-                        else:
-                            running = False
-                    elif e.key in (pygame.K_F11, pygame.K_f):
-                        self.fs.toggle()
-                    elif e.key == pygame.K_SPACE:
+                    break
+
+                while not self.cmd_q.empty():
+                    act = self.cmd_q.get_nowait()
+                    if act == "blink":
                         self.brain.trigger_blink(now)
-                    elif e.key == pygame.K_g:
+                    elif act == "glitch":
                         self.brain.trigger_glitch(now, 0.5, 1.0)
-                    elif e.key == pygame.K_LEFTBRACKET:
-                        self.cell_idx = max(0, self.cell_idx - 1)
-                    elif e.key == pygame.K_RIGHTBRACKET:
-                        self.cell_idx = min(len(CELL_SIZES) - 1, self.cell_idx + 1)
-                    elif e.key == pygame.K_q:
-                        self.q_idx = (self.q_idx + 1) % len(QUALITY)
-                elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
-                    self.brain.trigger_blink(now)
+                    elif act == "pause":
+                        self.paused = not self.paused
+                        self.state["paused"] = self.paused
+                    elif act == "quit":
+                        running = False
 
-            wx, wy, w, h = client_rect(self.hwnd)
-            if w < 16 or h < 16:
-                pygame.time.wait(30)
-                continue
-            self.ensure_atlas()
-            self.ensure_targets(w, h)
+                for e in pygame.event.get():
+                    if e.type == pygame.QUIT:
+                        running = False
+                    elif e.type == pygame.KEYDOWN:
+                        if e.key == pygame.K_ESCAPE:
+                            if self.fs.on:
+                                self.fs.toggle()
+                            elif not self.wallpaper_mode:
+                                running = False
+                        elif e.key in (pygame.K_F11, pygame.K_f) and not self.wallpaper_mode:
+                            self.fs.toggle()
+                        elif e.key == pygame.K_SPACE:
+                            self.brain.trigger_blink(now)
+                        elif e.key == pygame.K_g:
+                            self.brain.trigger_glitch(now, 0.5, 1.0)
+                        elif e.key == pygame.K_LEFTBRACKET:
+                            self.cell_idx = max(0, self.cell_idx - 1)
+                        elif e.key == pygame.K_RIGHTBRACKET:
+                            self.cell_idx = min(len(CELL_SIZES) - 1, self.cell_idx + 1)
+                        elif e.key == pygame.K_q:
+                            self.q_idx = (self.q_idx + 1) % len(QUALITY)
+                    elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+                        self.brain.trigger_blink(now)
 
-            cur = cursor_pos()
-            pup = self.pupil_screen_px(w, h)
-            yaw, pitch, pupil, lid, threat, glitch = self.brain.update(
-                now, dt, cur, (wx, wy, w, h), self.screen_h, pup)
-            t = now - self.start
+                if not running:
+                    break
 
-            # 1) scene
-            self.scene_fbo.use()
-            self.ctx.viewport = (0, 0, *self.scene_size)
-            ps = self.p_scene
-            ps["uRes"].value = self.scene_size
-            ps["uTime"].value = t
-            ps["uYaw"].value = yaw
-            ps["uPitch"].value = pitch
-            ps["uPupil"].value = pupil
-            ps["uLid"].value = lid
-            ps["uThreat"].value = threat
-            ps["uGlitch"].value = glitch
-            self.v_scene.render(moderngl.TRIANGLE_STRIP)
+                if self.paused:
+                    pygame.time.wait(100)
+                    continue
 
-            # 2) cells
-            self.cell_fbo.use()
-            self.ctx.viewport = (0, 0, *self.grid)
-            self.scene_tex.use(0)
-            self.cov_tex.use(1)
-            pc = self.p_cell
-            pc["uScene"].value = 0
-            pc["uCov"].value = 1
-            pc["uGrid"].value = self.grid
-            pc["uN"].value = self.n_glyphs
-            pc["uTime"].value = t
-            if "uThreat" in pc:
-                pc["uThreat"].value = threat
-            self.v_cell.render(moderngl.TRIANGLE_STRIP)
+                wx, wy, w, h = client_rect(self.hwnd)
+                if w < 16 or h < 16:
+                    pygame.time.wait(30)
+                    continue
+                self.ensure_atlas()
+                self.ensure_targets(w, h)
 
-            # 3) final
-            self.ctx.screen.use()
-            self.ctx.viewport = (0, 0, w, h)
-            self.cell_tex.use(0)
-            self.atlas_tex.use(1)
-            pf = self.p_final
-            pf["uCells"].value = 0
-            pf["uAtlas"].value = 1
-            pf["uGrid"].value = self.grid
-            pf["uRes"].value = (w, h)
-            pf["uN"].value = self.n_glyphs
-            pf["uTime"].value = t
-            pf["uGlitch"].value = glitch
-            if "uThreat" in pf:
-                pf["uThreat"].value = threat
-            self.v_final.render(moderngl.TRIANGLE_STRIP)
-            snap = os.environ.get("CRIMSON_SNAPSHOT")
-            if snap and t > float(os.environ.get("CRIMSON_SNAP_T", "2.0")):
-                data = self.ctx.screen.read(viewport=(0, 0, w, h), components=3)
-                img = pygame.image.frombuffer(data, (w, h), "RGB")
-                pygame.image.save(pygame.transform.flip(img, False, True), snap)
+                cur = cursor_pos()
+                pup = self.pupil_screen_px(w, h)
+                yaw, pitch, pupil, lid, threat, glitch = self.brain.update(
+                    now, dt, cur, (wx, wy, w, h), self.screen_h, pup)
+                t = now - self.start
+
+                # 1) scene
                 self.scene_fbo.use()
-                sd = self.scene_fbo.read(components=3)
-                simg = pygame.image.frombuffer(sd, self.scene_size, "RGB")
-                pygame.image.save(pygame.transform.flip(simg, False, True), snap.replace(".png", "_scene.png"))
-                running = False
-            pygame.display.flip()
+                self.ctx.viewport = (0, 0, *self.scene_size)
+                ps = self.p_scene
+                ps["uRes"].value = self.scene_size
+                ps["uTime"].value = t
+                ps["uYaw"].value = yaw
+                ps["uPitch"].value = pitch
+                ps["uPupil"].value = pupil
+                ps["uLid"].value = lid
+                ps["uThreat"].value = threat
+                ps["uGlitch"].value = glitch
+                self.v_scene.render(moderngl.TRIANGLE_STRIP)
 
-            # HUD
-            fps_acc += dt
-            fps_n += 1
-            if fps_acc > 0.5:
-                fps = fps_n / fps_acc
-                fps_acc, fps_n = 0.0, 0
-                pygame.display.set_caption(f"Eye - Crimson   |   {fps:.0f} FPS")
-            hud_t += dt
-            if hud_t > 0.08:
-                hud_t = 0.0
-                od = f"  {RED}[OVERDRIVE]{RST}" if threat > 0.45 else ""
-                tag = f"{RED}[MOUSE]{RST}" if threat > 0.45 else "[MOUSE]"
-                sys.stdout.write(
-                    f"\r\x1b[2K{tag}  x={cur[0]:04d} y={cur[1]:04d}  |  yaw={yaw:+.2f}  pitch={-pitch:+.2f}"
-                    f"  |  pupil={pupil:.2f}{od}")
-                sys.stdout.flush()
-        print()
-        pygame.quit()
+                # 2) cells
+                self.cell_fbo.use()
+                self.ctx.viewport = (0, 0, *self.grid)
+                self.scene_tex.use(0)
+                self.cov_tex.use(1)
+                pc = self.p_cell
+                pc["uScene"].value = 0
+                pc["uCov"].value = 1
+                pc["uGrid"].value = self.grid
+                pc["uN"].value = self.n_glyphs
+                pc["uTime"].value = t
+                if "uThreat" in pc:
+                    pc["uThreat"].value = threat
+                self.v_cell.render(moderngl.TRIANGLE_STRIP)
+
+                # 3) final
+                self.ctx.screen.use()
+                self.ctx.viewport = (0, 0, w, h)
+                self.cell_tex.use(0)
+                self.atlas_tex.use(1)
+                pf = self.p_final
+                pf["uCells"].value = 0
+                pf["uAtlas"].value = 1
+                pf["uGrid"].value = self.grid
+                pf["uRes"].value = (w, h)
+                pf["uN"].value = self.n_glyphs
+                pf["uTime"].value = t
+                pf["uGlitch"].value = glitch
+                if "uThreat" in pf:
+                    pf["uThreat"].value = threat
+                self.v_final.render(moderngl.TRIANGLE_STRIP)
+                snap = os.environ.get("CRIMSON_SNAPSHOT")
+                if snap and t > float(os.environ.get("CRIMSON_SNAP_T", "2.0")):
+                    data = self.ctx.screen.read(viewport=(0, 0, w, h), components=3)
+                    img = pygame.image.frombuffer(data, (w, h), "RGB")
+                    pygame.image.save(pygame.transform.flip(img, False, True), snap)
+                    self.scene_fbo.use()
+                    sd = self.scene_fbo.read(components=3)
+                    simg = pygame.image.frombuffer(sd, self.scene_size, "RGB")
+                    pygame.image.save(pygame.transform.flip(simg, False, True), snap.replace(".png", "_scene.png"))
+                    running = False
+                pygame.display.flip()
+                clock.tick(self.target_fps)
+
+                # HUD
+                fps_acc += dt
+                fps_n += 1
+                if fps_acc > 0.5:
+                    fps = fps_n / fps_acc
+                    fps_acc, fps_n = 0.0, 0
+                    if not self.wallpaper_mode:
+                        pygame.display.set_caption(f"Eye - Crimson   |   {fps:.0f} FPS")
+                hud_t += dt
+                if self.has_console and not self.wallpaper_mode and hud_t > 0.08:
+                    hud_t = 0.0
+                    od = f"  {RED}[OVERDRIVE]{RST}" if threat > 0.45 else ""
+                    tag = f"{RED}[MOUSE]{RST}" if threat > 0.45 else "[MOUSE]"
+                    sys.stdout.write(
+                        f"\r\x1b[2K{tag}  x={cur[0]:04d} y={cur[1]:04d}  |  yaw={yaw:+.2f}  pitch={-pitch:+.2f}"
+                        f"  |  pupil={pupil:.2f}{od}")
+                    sys.stdout.flush()
+        finally:
+            if self.hotkeys:
+                self.hotkeys.stop()
+            if self.tray:
+                try:
+                    self.tray.stop()
+                except Exception:
+                    pass
+            if self.wp:
+                self.wp.detach()
+            if self.stop_event:
+                kernel32.CloseHandle(self.stop_event)
+            if self.mutex:
+                kernel32.CloseHandle(self.mutex)
+            if self.has_console and not self.wallpaper_mode:
+                print()
+            pygame.quit()
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Eye - Crimson :: Interactive 3D Ink ASCII Eye & Live Wallpaper")
+    p.add_argument("--wallpaper", action="store_true", help="Run embedded behind Windows desktop icons as live wallpaper")
+    p.add_argument("--all-monitors", action="store_true", help="Span wallpaper across the full virtual desktop")
+    p.add_argument("--stop", action="store_true", help="Cleanly stop a running live wallpaper instance")
+    p.add_argument("--fullscreen", action="store_true", help="Start in borderless fullscreen (window mode)")
+    p.add_argument("--fps", type=int, default=60, help="Target frame rate cap (default: 60)")
+    p.add_argument("--quality", type=float, default=1.0, choices=QUALITY, help="Scene supersampling factor")
+    return p.parse_args()
 
 
 if __name__ == "__main__":
-    App().run()
+    args = parse_args()
+    if args.stop:
+        ok = signal_stop_wallpaper()
+        if sys.stdout:
+            print("[WALLPAPER] Stop signal sent." if ok else "[WALLPAPER] No running wallpaper found.")
+        sys.exit(0)
+    q_idx = QUALITY.index(args.quality)
+    App(
+        wallpaper=args.wallpaper,
+        all_monitors=args.all_monitors,
+        start_fullscreen=args.fullscreen,
+        target_fps=args.fps,
+        quality_idx=q_idx,
+    ).run()
