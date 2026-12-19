@@ -73,6 +73,31 @@ class RECT(ctypes.Structure):
                 ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 
+class SIZE(ctypes.Structure):
+    _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", ctypes.c_uint32),
+        ("biWidth", ctypes.c_long),
+        ("biHeight", ctypes.c_long),
+        ("biPlanes", ctypes.c_uint16),
+        ("biBitCount", ctypes.c_uint16),
+        ("biCompression", ctypes.c_uint32),
+        ("biSizeImage", ctypes.c_uint32),
+        ("biXPelsPerMeter", ctypes.c_long),
+        ("biYPelsPerMeter", ctypes.c_long),
+        ("biClrUsed", ctypes.c_uint32),
+        ("biClrImportant", ctypes.c_uint32),
+    ]
+
+
 class MSG(ctypes.Structure):
     _fields_ = [
         ("hwnd", ctypes.c_void_p),
@@ -85,6 +110,22 @@ class MSG(ctypes.Structure):
 
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", ctypes.c_uint),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", ctypes.c_void_p),
+        ("hIcon", ctypes.c_void_p),
+        ("hCursor", ctypes.c_void_p),
+        ("hbrBackground", ctypes.c_void_p),
+        ("lpszMenuName", ctypes.c_wchar_p),
+        ("lpszClassName", ctypes.c_wchar_p),
+    ]
 
 user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
 user32.GetWindowLongW.restype = ctypes.c_long
@@ -102,6 +143,34 @@ user32.SetParent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 user32.SetParent.restype = ctypes.c_void_p
 user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
 user32.SetLayeredWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_ubyte, ctypes.c_uint32]
+user32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+user32.DefWindowProcW.restype = ctypes.c_ssize_t
+user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+user32.CreateWindowExW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+user32.CreateWindowExW.restype = ctypes.c_void_p
+user32.DestroyWindow.argtypes = [ctypes.c_void_p]
+user32.GetDC.argtypes = [ctypes.c_void_p]
+user32.GetDC.restype = ctypes.c_void_p
+user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.PeekMessageW.argtypes = [ctypes.POINTER(MSG), ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+user32.TranslateMessage.argtypes = [ctypes.POINTER(MSG)]
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(MSG)]
+gdi32 = ctypes.windll.gdi32
+gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+gdi32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.POINTER(BITMAPINFOHEADER), ctypes.c_uint,
+                                   ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
+gdi32.CreateDIBSection.restype = ctypes.c_void_p
+gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+gdi32.SelectObject.restype = ctypes.c_void_p
+gdi32.BitBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                         ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint32]
+gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+kernel32.GetModuleHandleW.restype = ctypes.c_void_p
 user32.SendMessageTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t,
                                        ctypes.c_ssize_t, ctypes.c_uint, ctypes.c_uint,
                                        ctypes.POINTER(ctypes.c_ulong)]
@@ -190,34 +259,64 @@ class Fullscreen:
 
 
 class DesktopWallpaper:
-    """Embeds an OpenGL window behind Windows desktop icons (Win10 & Win11 24H2/25H2)."""
-    GWL_STYLE = -16
-    GWL_EXSTYLE = -20
-    WS_OVERLAPPEDWINDOW = 0x00CF0000
-    WS_POPUP = 0x80000000
+    """Native Win32 WS_EX_LAYERED desktop surface driven by SetLayeredWindowAttributes + BitBlt.
+    Works on both Windows 10 / Win11 <=23H2 (WorkerW) and Windows 11 24H2/25H2 (raised Progman).
+    Uses an offscreen OpenGL context so DWM compositing is rock-solid and NVIDIA overlay never pops up.
+    """
+    CLASS_NAME = "CrimsonHunterWallpaperClass"
     WS_CHILD = 0x40000000
     WS_VISIBLE = 0x10000000
     WS_CLIPSIBLINGS = 0x04000000
-    WS_EX_APPWINDOW = 0x00040000
     WS_EX_LAYERED = 0x00080000
     WS_EX_TOOLWINDOW = 0x00000080
     WS_EX_NOACTIVATE = 0x08000000
     LWA_ALPHA = 0x00000002
+    SRCCOPY = 0x00CC0020
     SWP_FRAMECHANGED = 0x0020
     SWP_NOACTIVATE = 0x0010
     SWP_SHOWWINDOW = 0x0040
     SWP_NOZORDER = 0x0004
+    WM_ERASEBKGND = 0x0014
+    PM_REMOVE = 0x0001
     SPI_GETDESKWALLPAPER = 0x0073
     SPI_SETDESKWALLPAPER = 0x0014
     SPIF_SENDCHANGE = 0x0002
 
-    def __init__(self, hwnd, all_monitors=False):
-        self.hwnd = hwnd
+    _class_registered = False
+    _wndproc_ref = None
+
+    def __init__(self, all_monitors=False):
         self.all_monitors = all_monitors
-        self.attached = False
+        self.hwnd = None
         self.parent = None
         self.insert_after = None
+        self.attached = False
+        self.win_dc = None
+        self.mem_dc = None
+        self.dib = None
+        self.bits = ctypes.c_void_p()
+        self.dib_view = None
+        self.size = (0, 0)
+        self._msg = MSG()
         self.orig_wallpaper = self._get_wallpaper()
+
+    @classmethod
+    def _ensure_class(cls):
+        if cls._class_registered:
+            return
+        def wndproc(hwnd, msg, wp, lp):
+            if msg == cls.WM_ERASEBKGND:
+                return 1
+            return user32.DefWindowProcW(hwnd, msg, wp, lp)
+        cls._wndproc_ref = WNDPROC(wndproc)
+        wc = WNDCLASSW(
+            lpfnWndProc=cls._wndproc_ref,
+            hInstance=kernel32.GetModuleHandleW(None),
+            hbrBackground=None,
+            lpszClassName=cls.CLASS_NAME,
+        )
+        user32.RegisterClassW(ctypes.byref(wc))
+        cls._class_registered = True
 
     def _get_wallpaper(self):
         buf = ctypes.create_unicode_buffer(520)
@@ -230,7 +329,6 @@ class DesktopWallpaper:
         if not progman:
             return None, None
         res = ctypes.c_ulong()
-        # Trigger WorkerW creation behind desktop icons
         user32.SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, 0x0, 1000, ctypes.byref(res))
         user32.SendMessageTimeoutW(progman, 0x052C, 0, 0, 0x0, 1000, ctypes.byref(res))
 
@@ -247,13 +345,13 @@ class DesktopWallpaper:
 
         user32.EnumWindows(WNDENUMPROC(cb), 0)
 
-        # Classic Win10 / Win11 <=23H2: top-level WorkerW sibling right after DefView host
+        # Classic Win10 / Win11 <=23H2: sibling top-level WorkerW right after DefView host
         if defview_host.value:
             sibling = user32.FindWindowExW(None, defview_host.value, "WorkerW", None)
             if sibling:
                 return sibling, None
 
-        # Win11 24H2/25H2 raised desktop: SHELLDLL_DefView and WorkerW are children of Progman
+        # Win11 24H2/25H2 raised desktop: SHELLDLL_DefView & WorkerW are children of Progman
         if defview_host.value == progman and defview.value:
             return progman, defview.value
 
@@ -264,62 +362,87 @@ class DesktopWallpaper:
 
     def _target_rect(self):
         if self.all_monitors:
-            w = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
-            h = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
-            return 0, 0, w, h
+            return 0, 0, user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
         sw = user32.GetSystemMetrics(0)
         sh = user32.GetSystemMetrics(1)
-        vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
-        vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
-        # Progman client origin corresponds to virtual screen origin (vx, vy)
+        vx = user32.GetSystemMetrics(76)
+        vy = user32.GetSystemMetrics(77)
         return -vx, -vy, sw, sh
 
-    def attach(self):
+    def create_and_attach(self):
+        self._ensure_class()
         parent, insert_after = self._find_host()
         if not parent:
-            return False
+            return None
         self.parent = parent
         self.insert_after = insert_after
-        h = self.hwnd
-
-        style = user32.GetWindowLongW(h, self.GWL_STYLE) & 0xFFFFFFFF
-        style = (style & ~(self.WS_OVERLAPPEDWINDOW | self.WS_POPUP)) | self.WS_CHILD | self.WS_VISIBLE | self.WS_CLIPSIBLINGS
-        user32.SetWindowLongW(h, self.GWL_STYLE, s32(style))
-
-        ex = user32.GetWindowLongW(h, self.GWL_EXSTYLE) & 0xFFFFFFFF
-        ex = (ex & ~self.WS_EX_APPWINDOW) | self.WS_EX_TOOLWINDOW | self.WS_EX_NOACTIVATE
-        if insert_after:
-            # Win11 24H2/25H2 raised desktop: Progman uses WS_EX_NOREDIRECTIONBITMAP,
-            # so child wallpaper windows must be WS_EX_LAYERED to render in DWM.
-            ex |= self.WS_EX_LAYERED
-        user32.SetWindowLongW(h, self.GWL_EXSTYLE, s32(ex))
-        user32.SetParent(h, parent)
-        if insert_after:
-            user32.SetLayeredWindowAttributes(h, 0, 255, self.LWA_ALPHA)
-        self.sync_rect()
-        self.attached = True
-        return True
-
-    def sync_rect(self):
-        if not self.parent:
-            return
         x, y, w, h = self._target_rect()
+        self.size = (w, h)
+
+        ex = self.WS_EX_LAYERED | self.WS_EX_TOOLWINDOW | self.WS_EX_NOACTIVATE
+        st = self.WS_CHILD | self.WS_VISIBLE | self.WS_CLIPSIBLINGS
+        hinst = kernel32.GetModuleHandleW(None)
+        self.hwnd = user32.CreateWindowExW(
+            ex, self.CLASS_NAME, "CrimsonHunterWallpaper", st, x, y, w, h, parent, None, hinst, None
+        )
+        if not self.hwnd:
+            return None
+
+        user32.SetLayeredWindowAttributes(self.hwnd, 0, 255, self.LWA_ALPHA)
         flags = self.SWP_FRAMECHANGED | self.SWP_NOACTIVATE | self.SWP_SHOWWINDOW
-        if self.insert_after:
-            user32.SetWindowPos(self.hwnd, self.insert_after, x, y, w, h, flags)
+        if insert_after:
+            user32.SetWindowPos(self.hwnd, insert_after, x, y, w, h, flags)
         else:
             user32.SetWindowPos(self.hwnd, None, x, y, w, h, flags | self.SWP_NOZORDER)
 
-    def detach(self):
+        # Allocate bottom-up 32-bit BGRA DIB (matches OpenGL bottom-up origin with zero flip)
+        self.win_dc = user32.GetDC(self.hwnd)
+        self.mem_dc = gdi32.CreateCompatibleDC(self.win_dc)
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = w
+        bmi.biHeight = h  # positive = bottom-up
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        self.dib = gdi32.CreateDIBSection(
+            self.mem_dc, ctypes.byref(bmi), 0, ctypes.byref(self.bits), None, 0
+        )
+        gdi32.SelectObject(self.mem_dc, self.dib)
+        self.dib_view = (ctypes.c_char * (w * h * 4)).from_address(self.bits.value)
+        self.attached = True
+        return self.hwnd
+
+    def pump_messages(self):
+        while user32.PeekMessageW(ctypes.byref(self._msg), self.hwnd, 0, 0, self.PM_REMOVE):
+            user32.TranslateMessage(ctypes.byref(self._msg))
+            user32.DispatchMessageW(ctypes.byref(self._msg))
+
+    def present_from_fbo(self, fbo):
         if not self.attached:
             return
-        user32.ShowWindow(self.hwnd, 0)  # SW_HIDE
-        user32.SetParent(self.hwnd, None)
-        self.attached = False
-        # Cleanly repaint the user's original desktop wallpaper
-        if self.orig_wallpaper:
-            user32.SystemParametersInfoW(
-                self.SPI_SETDESKWALLPAPER, 0, self.orig_wallpaper, self.SPIF_SENDCHANGE)
+        self.pump_messages()
+        fbo.read_into(self.dib_view, components=4)
+        gdi32.BitBlt(self.win_dc, 0, 0, self.size[0], self.size[1], self.mem_dc, 0, 0, self.SRCCOPY)
+
+    def detach(self):
+        if self.dib:
+            gdi32.DeleteObject(self.dib)
+            self.dib = None
+        if self.mem_dc:
+            gdi32.DeleteDC(self.mem_dc)
+            self.mem_dc = None
+        if self.win_dc and self.hwnd:
+            user32.ReleaseDC(self.hwnd, self.win_dc)
+            self.win_dc = None
+        if self.hwnd:
+            user32.DestroyWindow(self.hwnd)
+            self.hwnd = None
+        if self.attached:
+            self.attached = False
+            if self.orig_wallpaper:
+                user32.SystemParametersInfoW(
+                    self.SPI_SETDESKWALLPAPER, 0, self.orig_wallpaper, self.SPIF_SENDCHANGE
+                )
 
 
 class GlobalHotkeys:
@@ -782,7 +905,7 @@ uniform sampler2D uCells;
 uniform sampler2D uAtlas;
 uniform vec2  uGrid, uRes;
 uniform int   uN;
-uniform float uTime, uGlitch, uThreat;
+uniform float uTime, uGlitch, uThreat, uBGRA;
 out vec4 frag;
 """ + NOISE + """
 float glyph(float gi, vec2 local, float dx){
@@ -835,7 +958,8 @@ void main(){
     vec2 v = uv - 0.5;
     col *= 1.0 - 0.48*dot(v, v)*1.6;
     col *= 0.985 + 0.015*sin(uTime*60.0);
-    frag = vec4(col, 1.0);
+    vec3 outc = clamp(col, 0.0, 1.0);
+    frag = uBGRA > 0.5 ? vec4(outc.b, outc.g, outc.r, 1.0) : vec4(outc, 1.0);
 }
 """
 
@@ -1128,39 +1252,44 @@ class App:
                 sys.exit(0)
             self.stop_event = kernel32.CreateEventW(None, True, False, STOP_EVENT_NAME)
 
-        pygame.init()
-        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
-        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
-        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
         self.cell_idx = 3
         cw, ch = CELL_SIZES[self.cell_idx]
+        self.wp = None
         if wallpaper:
-            sw = user32.GetSystemMetrics(78 if all_monitors else 0)
-            sh = user32.GetSystemMetrics(79 if all_monitors else 1)
-            self.size = (sw, sh)
-            flags = pygame.OPENGL | pygame.DOUBLEBUF | pygame.NOFRAME
-        else:
-            self.size = (192 * cw, 72 * ch)
-            flags = pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE
-        pygame.display.set_caption("Eyes - Crimson Hunter")
-        try:
-            pygame.display.set_mode(self.size, flags, vsync=1)
-        except Exception:
-            pygame.display.set_mode(self.size, flags)
-        self.hwnd = pygame.display.get_wm_info()["window"]
-        self.fs = Fullscreen(self.hwnd)
-        self.wp = DesktopWallpaper(self.hwnd, all_monitors=all_monitors) if wallpaper else None
-        if self.wp:
-            if not self.wp.attach() and self.has_console:
-                print("[WALLPAPER] Warning: could not attach to desktop host; running borderless.")
+            pygame.font.init()
+            self.wp = DesktopWallpaper(all_monitors=all_monitors)
+            self.hwnd = self.wp.create_and_attach()
+            if not self.hwnd:
+                if self.has_console:
+                    print("[WALLPAPER] ERROR: could not attach to Windows desktop host.")
+                sys.exit(1)
+            self.size = self.wp.size
+            self.fs = None
+            self.ctx = moderngl.create_standalone_context()
             self.hotkeys = GlobalHotkeys(self.cmd_q)
             self.hotkeys.start()
             self.tray = start_tray(self.cmd_q, self.state)
-        elif start_fullscreen:
-            self.fs.toggle()
+        else:
+            pygame.init()
+            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
+            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
+            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
+            self.size = (192 * cw, 72 * ch)
+            flags = pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE
+            pygame.display.set_caption("Eyes - Crimson Hunter")
+            try:
+                pygame.display.set_mode(self.size, flags, vsync=1)
+            except Exception:
+                pygame.display.set_mode(self.size, flags)
+            self.hwnd = pygame.display.get_wm_info()["window"]
+            self.fs = Fullscreen(self.hwnd)
+            if start_fullscreen:
+                self.fs.toggle()
+            self.ctx = moderngl.create_context()
 
-        self.ctx = moderngl.create_context()
         self.screen_h = user32.GetSystemMetrics(1)
+        self.final_tex = None
+        self.final_fbo = None
 
         quad = self.ctx.buffer(np.array([-1, -1, 1, -1, -1, 1, 1, 1], "f4").tobytes())
         self.p_scene = self.ctx.program(vertex_shader=VERT, fragment_shader=SCENE_FRAG)
@@ -1208,7 +1337,7 @@ class App:
         key = (w, h, cols, rows, sw, sh)
         if key == self.res_key:
             return
-        for name in ("scene_tex", "scene_fbo", "cell_tex", "cell_fbo"):
+        for name in ("scene_tex", "scene_fbo", "cell_tex", "cell_fbo", "final_tex", "final_fbo"):
             o = getattr(self, name, None)
             if o:
                 o.release()
@@ -1220,6 +1349,12 @@ class App:
         self.cell_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
         self.cell_tex.repeat_x = self.cell_tex.repeat_y = False
         self.cell_fbo = self.ctx.framebuffer([self.cell_tex])
+        if self.wallpaper_mode:
+            self.final_tex = self.ctx.texture((w, h), 4)
+            self.final_fbo = self.ctx.framebuffer([self.final_tex])
+        else:
+            self.final_tex = None
+            self.final_fbo = None
         self.grid = (cols, rows)
         self.scene_size = (sw, sh)
         self.res_key = key
@@ -1287,47 +1422,51 @@ class App:
                     elif act == "quit":
                         running = False
 
-                for e in pygame.event.get():
-                    if e.type == pygame.QUIT:
-                        running = False
-                    elif e.type == pygame.KEYDOWN:
-                        if e.key == pygame.K_ESCAPE:
-                            if self.fs.on:
+                if not self.wallpaper_mode:
+                    for e in pygame.event.get():
+                        if e.type == pygame.QUIT:
+                            running = False
+                        elif e.type == pygame.KEYDOWN:
+                            if e.key == pygame.K_ESCAPE:
+                                if self.fs.on:
+                                    self.fs.toggle()
+                                else:
+                                    running = False
+                            elif e.key in (pygame.K_F11, pygame.K_f):
                                 self.fs.toggle()
-                            elif not self.wallpaper_mode:
-                                running = False
-                        elif e.key in (pygame.K_F11, pygame.K_f) and not self.wallpaper_mode:
-                            self.fs.toggle()
-                        elif e.key == pygame.K_SPACE:
+                            elif e.key == pygame.K_SPACE:
+                                self.brain.trigger_blink(now)
+                            elif e.key == pygame.K_h:
+                                self.brain.trigger_hunt(now)
+                            elif e.key == pygame.K_o:
+                                self.outline = not self.outline
+                                self.state["outline"] = self.outline
+                            elif e.key == pygame.K_g:
+                                self.brain.trigger_glitch(now, 0.5, 1.0)
+                            elif e.key == pygame.K_LEFTBRACKET:
+                                self.cell_idx = max(0, self.cell_idx - 1)
+                            elif e.key == pygame.K_RIGHTBRACKET:
+                                self.cell_idx = min(len(CELL_SIZES) - 1, self.cell_idx + 1)
+                            elif e.key == pygame.K_q:
+                                self.q_idx = (self.q_idx + 1) % len(QUALITY)
+                        elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
                             self.brain.trigger_blink(now)
-                        elif e.key == pygame.K_h:
+                        elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 3:
                             self.brain.trigger_hunt(now)
-                        elif e.key == pygame.K_o:
-                            self.outline = not self.outline
-                            self.state["outline"] = self.outline
-                        elif e.key == pygame.K_g:
-                            self.brain.trigger_glitch(now, 0.5, 1.0)
-                        elif e.key == pygame.K_LEFTBRACKET:
-                            self.cell_idx = max(0, self.cell_idx - 1)
-                        elif e.key == pygame.K_RIGHTBRACKET:
-                            self.cell_idx = min(len(CELL_SIZES) - 1, self.cell_idx + 1)
-                        elif e.key == pygame.K_q:
-                            self.q_idx = (self.q_idx + 1) % len(QUALITY)
-                    elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
-                        self.brain.trigger_blink(now)
-                    elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 3:
-                        self.brain.trigger_hunt(now)
 
                 if not running:
                     break
 
                 if self.paused:
-                    pygame.time.wait(100)
+                    time.sleep(0.08)
                     continue
 
-                wx, wy, w, h = client_rect(self.hwnd)
+                if self.wallpaper_mode:
+                    wx, wy, w, h = client_rect(self.hwnd)
+                else:
+                    wx, wy, w, h = client_rect(self.hwnd)
                 if w < 16 or h < 16:
-                    pygame.time.wait(30)
+                    time.sleep(0.03)
                     continue
                 self.ensure_atlas()
                 self.ensure_targets(w, h)
@@ -1375,7 +1514,8 @@ class App:
                 self.v_cell.render(moderngl.TRIANGLE_STRIP)
 
                 # 3) final
-                self.ctx.screen.use()
+                out_fbo = self.final_fbo if self.wallpaper_mode else self.ctx.screen
+                out_fbo.use()
                 self.ctx.viewport = (0, 0, w, h)
                 self.cell_tex.use(0)
                 self.atlas_tex.use(1)
@@ -1387,21 +1527,31 @@ class App:
                 pf["uN"].value = self.n_glyphs
                 pf["uTime"].value = t
                 pf["uGlitch"].value = glitch
+                set_u(pf, "uBGRA", 1.0 if self.wallpaper_mode else 0.0)
                 if "uThreat" in pf:
                     pf["uThreat"].value = threat
                 self.v_final.render(moderngl.TRIANGLE_STRIP)
                 snap = os.environ.get("CRIMSON_SNAPSHOT")
                 if snap and t > float(os.environ.get("CRIMSON_SNAP_T", "2.0")):
-                    data = self.ctx.screen.read(viewport=(0, 0, w, h), components=3)
+                    data = out_fbo.read(viewport=(0, 0, w, h), components=3)
                     img = pygame.image.frombuffer(data, (w, h), "RGB")
+                    if self.wallpaper_mode:
+                        arr = np.frombuffer(data, dtype=np.uint8).reshape((h, w, 3))[:, :, [2, 1, 0]]
+                        img = pygame.image.frombuffer(arr.tobytes(), (w, h), "RGB")
                     pygame.image.save(pygame.transform.flip(img, False, True), snap)
                     self.scene_fbo.use()
                     sd = self.scene_fbo.read(components=3)
                     simg = pygame.image.frombuffer(sd, self.scene_size, "RGB")
                     pygame.image.save(pygame.transform.flip(simg, False, True), snap.replace(".png", "_scene.png"))
                     running = False
-                pygame.display.flip()
-                clock.tick(self.target_fps)
+                if self.wallpaper_mode:
+                    self.wp.present_from_fbo(out_fbo)
+                    frame_sleep = (1.0 / self.target_fps) - (time.perf_counter() - now)
+                    if frame_sleep > 0.001:
+                        time.sleep(frame_sleep)
+                else:
+                    pygame.display.flip()
+                    clock.tick(self.target_fps)
 
                 # HUD
                 fps_acc += dt
