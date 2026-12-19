@@ -1,0 +1,888 @@
+"""
+Eye - Crimson :: 3D Spherical Ink ASCII
+=======================================
+GPU (OpenGL 3.3 / moderngl) re-creation of the gothic crimson-black-white ASCII eye.
+
+Pipeline (all on the GPU, every frame):
+  1. SCENE pass  - ray-traced 3D eyeball (sphere + cornea), procedural iris / sclera /
+                   veins / eyelids / lashes / skin, rendered at full window resolution.
+  2. CELL pass   - every ASCII cell samples its 2x3 sub-cell luminance and picks the glyph
+                   whose real font coverage matches best (shape-aware ASCII), then maps the
+                   colour onto the Gothic 3-tone Xerox ramp (black / crimson / white).
+  3. FINAL pass  - draws the glyphs from a font atlas, adds crimson glow, chromatic split,
+                   row-tear glitches and cyan glitch sparks in OVERDRIVE.
+
+The eye tracks the global mouse cursor anywhere on the screen (Cursor Hook), does
+saccades + micro-saccades, blinks, breathes its pupil, and goes into OVERDRIVE when the
+cursor gets close to the pupil.
+
+Controls:
+  Esc          quit
+  Space / LMB  blink
+  F11 / F      borderless fullscreen
+  [  ]         smaller / bigger glyphs (more / fewer cells)
+  Q            render quality (scene supersampling 0.75x / 1x / 1.5x / 2x)
+  G            glitch burst
+"""
+import ctypes
+import math
+import os
+import random
+import sys
+import time
+
+import numpy as np
+import pygame
+import moderngl
+
+# --------------------------------------------------------------------------------------
+# Win32 helpers (DPI awareness, global cursor, window rect, fullscreen)
+# --------------------------------------------------------------------------------------
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+user32 = ctypes.windll.user32
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+user32.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(RECT)]
+user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(RECT)]
+user32.ClientToScreen.argtypes = [ctypes.c_void_p, ctypes.POINTER(POINT)]
+
+
+def cursor_pos():
+    pt = POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return pt.x, pt.y
+
+
+def client_rect(hwnd):
+    r = RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(r))
+    pt = POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    return pt.x, pt.y, r.right - r.left, r.bottom - r.top
+
+
+def s32(v):
+    v &= 0xFFFFFFFF
+    return v - (1 << 32) if v >= (1 << 31) else v
+
+
+class Fullscreen:
+    GWL_STYLE = -16
+    WS_OVERLAPPEDWINDOW = 0x00CF0000
+    WS_POPUP = 0x80000000
+    SWP_FRAMECHANGED = 0x0020
+    SWP_SHOWWINDOW = 0x0040
+    SWP_NOZORDER = 0x0004
+
+    def __init__(self, hwnd):
+        self.hwnd = hwnd
+        self.on = False
+        self.saved = None
+
+    def toggle(self):
+        h = self.hwnd
+        if not self.on:
+            r = RECT()
+            user32.GetWindowRect(h, ctypes.byref(r))
+            style = user32.GetWindowLongW(h, self.GWL_STYLE) & 0xFFFFFFFF
+            self.saved = (style, r.left, r.top, r.right - r.left, r.bottom - r.top)
+            new = (style & ~self.WS_OVERLAPPEDWINDOW) | self.WS_POPUP
+            user32.SetWindowLongW(h, self.GWL_STYLE, s32(new))
+            sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+            user32.SetWindowPos(h, None, 0, 0, sw, sh,
+                                self.SWP_FRAMECHANGED | self.SWP_SHOWWINDOW | self.SWP_NOZORDER)
+            self.on = True
+        else:
+            style, x, y, w, hh = self.saved
+            user32.SetWindowLongW(h, self.GWL_STYLE, s32(style))
+            user32.SetWindowPos(h, None, x, y, w, hh,
+                                self.SWP_FRAMECHANGED | self.SWP_SHOWWINDOW | self.SWP_NOZORDER)
+            self.on = False
+
+
+# --------------------------------------------------------------------------------------
+# Shaders
+# --------------------------------------------------------------------------------------
+VERT = """
+#version 330
+in vec2 in_pos;
+void main(){ gl_Position = vec4(in_pos, 0.0, 1.0); }
+"""
+
+NOISE = """
+float hash13(vec3 p){ p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+float vnoise(vec3 p){
+    vec3 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
+    return mix(mix(mix(hash13(i),               hash13(i+vec3(1,0,0)), f.x),
+                   mix(hash13(i+vec3(0,1,0)),   hash13(i+vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash13(i+vec3(0,0,1)),   hash13(i+vec3(1,0,1)), f.x),
+                   mix(hash13(i+vec3(0,1,1)),   hash13(i+vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p){ float a = 0.5, s = 0.0; for(int i=0;i<5;i++){ s += a*vnoise(p); p = p*2.03 + vec3(1.7,9.2,3.1); a *= 0.5; } return s / 0.96875; }
+float fbm3(vec3 p){ float a = 0.5, s = 0.0; for(int i=0;i<3;i++){ s += a*vnoise(p); p = p*2.07 + vec3(4.1,1.3,7.7); a *= 0.5; } return s / 0.875; }
+"""
+
+SCENE_FRAG = """
+#version 330
+uniform vec2  uRes;
+uniform float uTime, uYaw, uPitch, uPupil, uLid, uThreat, uGlitch;
+out vec4 frag;
+""" + NOISE + """
+const float R    = 1.55;     // eyeball radius (screen units, screen height = 2)
+const float IRIS = 0.405;    // angular radius of the iris (rad)
+const vec3  LDIR = normalize(vec3(-0.45, 0.55, 0.75));
+const vec3  CRIM = vec3(0.80, 0.04, 0.10);
+const vec3  INK  = vec3(0.025, 0.0, 0.006);
+
+mat3 eyeRot(){
+    float cy = cos(uYaw), sy = sin(uYaw), cp = cos(uPitch), sp = sin(uPitch);
+    mat3 ry = mat3(cy,0.0,-sy,  0.0,1.0,0.0,  sy,0.0,cy);
+    mat3 rx = mat3(1.0,0.0,0.0, 0.0,cp,-sp,   0.0,sp,cp);
+    return ry * rx;   // local +Z -> gaze direction (yaw + = right, pitch + = up)
+}
+
+vec3 irisTex(float s, float phi, float r){
+    vec2 cs = vec2(cos(phi), sin(phi));
+    vec3 white = vec3(0.95, 0.90, 0.89);
+    float fib    = vnoise(vec3(cs*42.0, s*3.5));                // fine radial fibres
+    float fib2   = vnoise(vec3(cs*90.0, s*1.5 + 4.0));
+    float streak = fbm(vec3(cs*13.0, s*1.4 + 3.0));             // crimson streaks
+    float spokes = fbm3(vec3(cs*5.5,  s*0.6 + 11.0));           // big crimson wedges
+    float red = smoothstep(0.53, 0.66, streak) * smoothstep(0.04, 0.22, s) * smoothstep(1.0, 0.62, s);
+    red = max(red, smoothstep(0.54, 0.60, spokes) * smoothstep(0.10, 0.45, s) * smoothstep(0.97, 0.70, s));
+    red = max(red, 0.85*smoothstep(0.70, 0.78, fib2) * smoothstep(0.15,0.4,s) * smoothstep(0.9,0.6,s));
+    red = clamp(red * (0.85 + 0.35*uThreat), 0.0, 1.0);
+    vec3 c = mix(white, CRIM, red);
+    c *= 0.78 + 0.34*fib;
+    // collarette (zig-zag ring)
+    float zz = 0.30 + 0.035*sin(phi*17.0 + 2.0*fbm3(vec3(cs*3.0, 1.0)));
+    c = mix(c, CRIM*0.55, 0.75*smoothstep(0.03, 0.0, abs(s - zz)));
+    // crypts
+    float cr = vnoise(vec3(cs*10.0, s*6.0 + 7.0));
+    c *= 1.0 - 0.30*smoothstep(0.78, 0.86, cr)*step(s, 0.85)*step(0.12, s);
+    // pupillary ruff
+    c *= mix(0.18, 1.0, smoothstep(0.0, 0.07, s));
+    // outer iris darkening towards limbus
+    c *= mix(1.0, 0.55, smoothstep(0.75, 0.92, s));
+    return c;
+}
+
+vec3 scleraTex(vec3 l, float theta){
+    vec3 w = vec3(0.93, 0.87, 0.86);
+    float v1 = fbm(l*3.2 + vec3(2.0, 0.0, 1.0));
+    float v2 = fbm(l*6.5 + vec3(5.0, 3.0, 0.0));
+    float v3 = fbm3(l*13.0 + vec3(1.0, 8.0, 2.0));
+    float r1 = 1.0 - abs(v1 - 0.5)*2.0;
+    float r2 = 1.0 - abs(v2 - 0.5)*2.0;
+    float r3 = 1.0 - abs(v3 - 0.5)*2.0;
+    float edge = smoothstep(0.42, 1.05, theta);
+    float veins = smoothstep(0.935, 0.985, r1)*(0.35 + 0.9*edge)
+                + smoothstep(0.950, 0.990, r2)*edge*0.85
+                + smoothstep(0.960, 0.995, r3)*edge*edge*0.6;
+    veins *= 0.65 + 0.9*uThreat;
+    float blush = smoothstep(0.55, 1.25, theta)*0.55 + (fbm3(l*2.0) - 0.5)*0.3;
+    vec3 c = mix(w, vec3(0.86, 0.40, 0.42), clamp(blush*(0.55 + 0.6*uThreat), 0.0, 1.0));
+    return mix(c, vec3(0.72, 0.02, 0.07), clamp(veins, 0.0, 1.0));
+}
+
+vec3 scene(vec2 p){
+    float t = uTime;
+    // ---------------- eyelid geometry (almond aperture) ----------------
+    vec2 q = vec2(p.x, p.y - 0.05*p.x - 0.03);
+    float W  = 1.44;
+    float xn = q.x / W;
+    float f  = clamp(1.0 - xn*xn, 0.0, 1.0);
+    float look = uPitch / 0.27;
+    float yUo = 0.68*pow(f, 0.70)*(1.0 - 0.10*xn) + 0.13*look*f;
+    float yL  = -0.56*pow(f, 0.95)*(1.0 + 0.07*xn) + 0.035*look*f;
+    float yU  = mix(yL + 0.008, yUo, uLid);
+    float dU = q.y - yU;
+    float dL = yL - q.y;
+    bool  open = (dU < 0.0) && (dL < 0.0) && (f > 0.0);
+    bool  upperSide = q.y > 0.5*(yU + yL);
+    float edgeD = upperSide ? dU : dL;
+    edgeD = max(edgeD, (abs(xn) - 1.0)*W);
+
+    vec3 col;
+    if (open) {
+        // ---------------- 3D eyeball ----------------
+        float z = sqrt(max(R*R - dot(p, p), 0.0));
+        vec3 n  = normalize(vec3(p, z));
+        mat3 M  = eyeRot();
+        vec3 l  = transpose(M) * n;           // inverse-rotate the sphere normal
+        float theta = acos(clamp(l.z, -1.0, 1.0));
+        float phi   = atan(l.y, l.x);
+        float r     = theta / IRIS;
+
+        // cornea refraction: iris seen slightly magnified
+        float rI = r * (1.0 - 0.06*smoothstep(1.1, 0.0, r));
+        float rp = min(0.50 * uPupil, 0.64);
+        float pe = rp * (1.0 + 0.06*(vnoise(vec3(cos(phi)*5.0, sin(phi)*5.0, t*0.3)) - 0.5));
+        // radial warp: iris pattern compresses / stretches with the pupil
+        float s = clamp((rI - pe) / (1.0 - pe), 0.0, 1.0);
+        vec3 ic = irisTex(s, phi, rI);
+        vec3 sc = scleraTex(l, theta);
+        col = mix(ic, sc, smoothstep(0.985, 1.06, r));
+        float ring = smoothstep(0.86, 0.97, r) * (1.0 - smoothstep(1.00, 1.11, r));
+        col = mix(col, INK*2.0, ring*0.96);
+        float pm = 1.0 - smoothstep(pe - 0.012, pe + 0.012, rI);
+        col = mix(col, vec3(0.012, 0.0, 0.004), pm);
+
+        // lighting
+        float ndl = max(dot(n, LDIR), 0.0);
+        col *= 0.50 + 0.62*ndl;
+        col *= mix(0.55, 1.0, smoothstep(R*0.98, R*0.6, length(p)));
+        // eyelid shadow / ambient occlusion
+        float occU = smoothstep(0.0, 0.20, -dU);
+        float occL = smoothstep(0.0, 0.09, -dL);
+        col *= mix(0.22, 1.0, occU) * mix(0.45, 1.0, occL);
+        // inner corner (caruncle)
+        float car = smoothstep(-0.80, -0.96, xn);
+        col = mix(col, vec3(0.62, 0.10, 0.14)*(0.55 + 0.6*fbm3(vec3(q*18.0, 3.0))), car);
+
+        // cornea specular
+        if (r < 1.2) {
+            vec3 nc = normalize(M * normalize(vec3(l.xy*2.1, l.z)));
+            vec3 rf = reflect(vec3(0.0, 0.0, -1.0), nc);
+            float sp = pow(max(dot(rf, LDIR), 0.0), 160.0);
+            float sp2 = pow(max(dot(rf, normalize(vec3(0.55, 0.25, 0.8))), 0.0), 900.0);
+            col += vec3(1.0, 0.97, 0.96) * (1.8*sp + 0.9*sp2) * smoothstep(1.2, 0.9, r) * occU;
+        }
+        // wet sheen on sclera
+        vec3 rs = reflect(vec3(0.0, 0.0, -1.0), n);
+        col += vec3(0.25) * pow(max(dot(rs, LDIR), 0.0), 45.0) * occU;
+    } else {
+        // ---------------- eyelids / skin (gothic xerox ink) ----------------
+        float warpN = fbm3(vec3(q*2.2, 1.0));
+        float wr  = fbm(vec3(q.x*2.6, edgeD*13.0 + warpN*2.4, 0.5));
+        float wr2 = fbm3(vec3(q.x*7.0, edgeD*30.0 + warpN*3.0, 4.0));
+        float pores = vnoise(vec3(q*60.0, 2.0));
+        float folds = smoothstep(0.60, 0.72, wr) * 0.9 + smoothstep(0.68, 0.76, wr2) * 0.5;
+        float near = smoothstep(1.0, 0.05, edgeD);
+        float lowerLit = upperSide ? 0.75 : 1.25;
+        float side = 0.75 + 0.45*smoothstep(0.4, -1.2, q.x);    // lit from the left
+        float lum = clamp(1.25 * folds * (0.55 + 0.7*pores) * near * lowerLit * side, 0.0, 1.2);
+        vec3 skinDark = vec3(0.11, 0.008, 0.02);
+        vec3 skinLit  = mix(vec3(0.95, 0.80, 0.78), CRIM, smoothstep(0.35, 0.75, fbm3(vec3(q*4.0, 9.0))));
+        col = mix(skinDark * (0.4 + 0.8*near), skinLit, clamp(lum, 0.0, 1.0));
+
+        // upper crease & far darkness
+        float crease = abs(edgeD - (0.30 + 0.04*sin(q.x*3.0)));
+        col *= mix(0.15, 1.0, smoothstep(0.0, 0.05, crease));
+        col *= smoothstep(1.25, 0.25, edgeD);
+
+        if (upperSide) {
+            // lash line + eyelashes
+            col *= smoothstep(0.012, 0.06, edgeD);
+            float u = xn;
+            float a = u*70.0 - edgeD*(70.0*u + 10.0) - edgeD*edgeD*40.0*sign(u) + 0.3*sin(u*40.0);
+            float len = 0.23 * (0.6 + 0.4*hash12(vec2(floor(a), 3.0))) * f;
+            float strand = smoothstep(0.30, 0.08, abs(fract(a) - 0.5)) * smoothstep(len, 0.0, edgeD);
+            col = mix(col, vec3(0.0), clamp(strand*1.2, 0.0, 1.0));
+        } else {
+            // wet waterline + lower lashes
+            float wl = smoothstep(0.035, 0.0, edgeD);
+            col = mix(col, vec3(0.80, 0.30, 0.34)*(0.6 + 0.6*vnoise(vec3(q*40.0, 1.0))), wl*0.9);
+            col += vec3(0.9) * smoothstep(0.012, 0.0, abs(edgeD - 0.012)) * 0.6 * smoothstep(0.5, -0.6, q.x);
+            float a = xn*60.0 + edgeD*(18.0*xn);
+            float strand = smoothstep(0.25, 0.05, abs(fract(a) - 0.5)) * smoothstep(0.09, 0.035, edgeD) * step(0.035, edgeD);
+            col = mix(col, vec3(0.0), strand*0.9);
+        }
+    }
+    // vignette
+    col *= smoothstep(2.35, 0.55, length(p*vec2(0.78, 1.0)));
+    return col;
+}
+
+void main(){
+    vec2 uv = gl_FragCoord.xy / uRes;
+    float aspect = uRes.x / uRes.y;
+    vec2 p = (uv*2.0 - 1.0) * vec2(aspect, 1.0);
+    // slice glitch
+    if (uGlitch > 0.01) {
+        float band = floor(p.y*22.0);
+        float gt = floor(uTime*18.0);
+        float h = hash12(vec2(band, gt));
+        if (h < uGlitch*0.22) p.x += (hash12(vec2(band, gt + 5.0)) - 0.5) * 0.35 * uGlitch;
+    }
+    frag = vec4(scene(p), 1.0);
+}
+"""
+
+CELL_FRAG = """
+#version 330
+uniform sampler2D uScene;
+uniform sampler2D uCov;
+uniform vec2  uGrid;
+uniform int   uN;
+uniform float uTime, uThreat;
+out vec4 frag;
+""" + NOISE + """
+const float BAYER[16] = float[16](0.,8.,2.,10.,12.,4.,14.,6.,3.,11.,1.,9.,15.,7.,13.,5.);
+void main(){
+    ivec2 cell = ivec2(gl_FragCoord.xy);
+    vec2 cs = 1.0 / uGrid;
+    float L[6];
+    vec3 csum = vec3(0.0);
+    for (int sy = 0; sy < 3; sy++)
+    for (int sx = 0; sx < 2; sx++) {
+        float acc = 0.0;
+        for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 3; i++) {
+            vec2 o = vec2((float(sx) + (float(i) + 0.5)/3.0) / 2.0,
+                          (float(sy) + (float(j) + 0.5)/3.0) / 3.0);
+            vec3 c = texture(uScene, (vec2(cell) + o) * cs).rgb;
+            csum += c;
+            float lum = dot(c, vec3(0.30, 0.59, 0.11));
+            float mx  = max(c.r, max(c.g, c.b));
+            acc += mix(lum, mx, 0.22);
+        }
+        L[(2 - sy)*2 + sx] = acc / 9.0;
+    }
+    // Gothic xerox contrast curve + ordered dither + paper grain
+    float d = (BAYER[(cell.x & 3) + (cell.y & 3)*4] / 16.0 - 0.47) * 0.07;
+    float grain = (hash12(vec2(cell) + floor(uTime*30.0)) - 0.5) * 0.035;
+    float meanL = 0.0;
+    for (int k = 0; k < 6; k++) {
+        float v = clamp((L[k] - 0.04) / 0.86 + d + grain, 0.0, 1.0);
+        L[k] = pow(v, 1.05);
+        meanL += L[k];
+    }
+    meanL /= 6.0;
+
+    // shape-aware glyph match
+    int best = 0; float bestE = 1e9;
+    for (int g = 0; g < uN; g++) {
+        vec3 a = texelFetch(uCov, ivec2(g, 0), 0).rgb;
+        vec3 b = texelFetch(uCov, ivec2(g, 1), 0).rgb;
+        float e = 0.0, m = (a.x+a.y+a.z+b.x+b.y+b.z)/6.0;
+        e += (a.x-L[0])*(a.x-L[0]) + (a.y-L[1])*(a.y-L[1]) + (a.z-L[2])*(a.z-L[2]);
+        e += (b.x-L[3])*(b.x-L[3]) + (b.y-L[4])*(b.y-L[4]) + (b.z-L[5])*(b.z-L[5]);
+        e += 3.0*(m - meanL)*(m - meanL);
+        if (e < bestE) { bestE = e; best = g; }
+    }
+
+    // 3-tone ramp: black / crimson / white
+    vec3 avg = csum / 54.0;
+    float mx = max(avg.r, max(avg.g, avg.b));
+    float mn = min(avg.r, min(avg.g, avg.b));
+    float sat = (mx - mn) / (mx + 1e-4);
+    vec3 CRIM  = vec3(0.90, 0.07, 0.16);
+    vec3 WHITE = vec3(0.97, 0.94, 0.93);
+    vec3 tone = mix(WHITE, CRIM, smoothstep(0.16, 0.42, sat));
+    tone = mix(tone, vec3(0.45, 0.02, 0.06), smoothstep(0.12, 0.0, mx));   // ink-dark crimson
+    float br = 0.34 + 0.76*smoothstep(0.02, 0.62, mx);
+    frag = vec4(tone * br, float(best));
+}
+"""
+
+FINAL_FRAG = """
+#version 330
+uniform sampler2D uCells;
+uniform sampler2D uAtlas;
+uniform vec2  uGrid, uRes;
+uniform int   uN;
+uniform float uTime, uGlitch, uThreat;
+out vec4 frag;
+""" + NOISE + """
+float glyph(float gi, vec2 local, float dx){
+    vec2 a = vec2((gi + clamp(local.x + dx, 0.0, 1.0)) / float(uN), 1.0 - local.y);
+    return texture(uAtlas, a).r;
+}
+void main(){
+    vec2 fc = gl_FragCoord.xy;
+    vec2 cellPx = uRes / uGrid;
+    vec2 cf = fc / cellPx;
+    ivec2 cell = ivec2(floor(cf));
+    vec2 local = fract(cf);
+
+    // row-tear glitch
+    float gt = floor(uTime*24.0);
+    float row = float(cell.y);
+    int shift = 0;
+    float hb = hash12(vec2(floor(row/3.0)*1.37, gt));
+    if (hb < uGlitch*0.16) shift = int(floor((hash12(vec2(row, gt + 7.0)) - 0.5) * 14.0 * uGlitch));
+    ivec2 c = clamp(cell + ivec2(shift, 0), ivec2(0), ivec2(uGrid) - 1);
+    vec4 cd = texelFetch(uCells, c, 0);
+
+    // chromatic split (stronger in OVERDRIVE)
+    float ca = (0.06 + 0.22*uGlitch) * (1.0 / max(cellPx.x/8.0, 0.5));
+    float mR = glyph(cd.a, local, ca);
+    float mG = glyph(cd.a, local, 0.0);
+    float mB = glyph(cd.a, local, -ca);
+    vec3 col = vec3(cd.r*mR, cd.g*mG, cd.b*mB) * 1.12;
+
+    // cyan / green glitch sparks
+    float hs = hash12(vec2(c) + gt*0.731);
+    if (hs < 0.0015 + 0.03*uGlitch && mG > 0.05)
+        col = mix(vec3(0.15, 0.95, 0.80), vec3(0.35, 1.0, 0.45), hash12(vec2(c)+3.0)) * mG;
+
+    // crimson glow (blurred cell colours)
+    vec2 uv = fc / uRes;
+    vec2 px = 1.0 / uGrid;
+    vec3 glow = vec3(0.0);
+    for (int j = -2; j <= 2; j++)
+    for (int i = -2; i <= 2; i++) {
+        float w = exp(-float(i*i + j*j) * 0.35);
+        glow += texture(uCells, uv + vec2(i, j)*px*1.2).rgb * w;
+    }
+    glow /= 10.0;
+    vec3 bg = vec3(0.018, 0.0, 0.005);
+    col = bg + col + glow * vec3(0.55, 0.06, 0.10) * 0.55;
+
+    // subtle scanline + vignette + flicker
+    col *= 0.94 + 0.06*sin(fc.y*3.14159);
+    vec2 v = uv - 0.5;
+    col *= 1.0 - 0.55*dot(v, v)*1.6;
+    col *= 0.985 + 0.015*sin(uTime*60.0);
+    frag = vec4(col, 1.0);
+}
+"""
+
+# --------------------------------------------------------------------------------------
+# Glyph atlas (real font coverage -> shape matching)
+# --------------------------------------------------------------------------------------
+CHARSET = (" .'`,:;-_~^\"!i|l/\\()[]{}<>+=*?rtfjcvxzunsoeaIJ1L7TYCVXZ"
+           "kyhdbqpgwmUQO0AHKNEFGPRSD#%&MW8B@$")
+
+
+def build_atlas(cw, ch):
+    font = None
+    for name in ("consolas", "cascadiamono", "lucidaconsole", "couriernew"):
+        path = pygame.font.match_font(name, bold=True)
+        if path:
+            size = int(ch * 1.25)
+            while size > 4:
+                f = pygame.font.Font(path, size)
+                f.set_bold(False)
+                gw, gh = f.size("@")
+                if gw <= cw and f.get_ascent() + f.get_descent() * 0 <= ch * 1.02:
+                    font = f
+                    break
+                size -= 1
+            if font:
+                break
+    if font is None:
+        font = pygame.font.Font(None, ch)
+
+    chars = list(dict.fromkeys(CHARSET))
+    n = len(chars)
+    atlas = np.zeros((ch, n * cw), np.float32)
+    cov = np.zeros((n, 6), np.float32)
+    for i, chx in enumerate(chars):
+        surf = pygame.Surface((cw, ch))
+        surf.fill((0, 0, 0))
+        g = font.render(chx, True, (255, 255, 255), (0, 0, 0))
+        gx = (cw - g.get_width()) // 2
+        gy = (ch - font.get_height()) // 2 + max(0, (font.get_height() - ch) // 4)
+        surf.blit(g, (gx, gy))
+        arr = pygame.surfarray.array3d(surf)[:, :, 0].T.astype(np.float32) / 255.0  # (ch, cw)
+        atlas[:, i * cw:(i + 1) * cw] = arr
+        for r in range(3):
+            for c in range(2):
+                y0, y1 = int(round(r * ch / 3)), int(round((r + 1) * ch / 3))
+                x0, x1 = int(round(c * cw / 2)), int(round((c + 1) * cw / 2))
+                cov[i, r * 2 + c] = arr[y0:y1, x0:x1].mean()
+    cov /= max(cov.max(), 1e-4)
+    cov = np.clip(cov * 1.05, 0, 1)
+    return atlas, cov, n
+
+
+# --------------------------------------------------------------------------------------
+# Eye behaviour (gaze, saccades, pupil, blink, threat, glitch)
+# --------------------------------------------------------------------------------------
+def spring(x, v, target, omega, dt):
+    f = 1.0 + 2.0 * dt * omega
+    oo = omega * omega
+    hoo = dt * oo
+    hhoo = dt * hoo
+    inv = 1.0 / (f + hhoo)
+    return (f * x + dt * v + hhoo * target) * inv, (v + hoo * (target - x)) * inv
+
+
+class EyeBrain:
+    YAW_MAX, PITCH_MAX = 0.42, 0.27
+
+    def __init__(self):
+        self.yaw = self.pitch = 0.0
+        self.vy = self.vp = 0.0
+        self.goal_y = self.goal_p = 0.0
+        self.micro = [0.0, 0.0]
+        self.next_micro = 0.0
+        self.pupil_scale = 1.0
+        self.threat = 0.0
+        self.blink = 0.0
+        self.blink_t = -1.0
+        self.next_blink = time.perf_counter() + random.uniform(1.5, 4.0)
+        self.double = False
+        self.glitch = 0.0
+        self.burst_end = 0.0
+        self.burst_amp = 0.0
+        self.last_cursor = None
+        self.last_move = time.perf_counter()
+        self.wander = (0.0, 0.0)
+        self.next_wander = 0.0
+        self.speed = 0.0
+
+    def trigger_blink(self, now):
+        if self.blink_t < 0:
+            self.blink_t = now
+
+    def trigger_glitch(self, now, dur=0.35, amp=0.8):
+        self.burst_end = now + dur
+        self.burst_amp = amp
+
+    def update(self, now, dt, cur, win, screen_h, pupil_px):
+        cx, cy = cur
+        wx, wy, ww, wh = win
+        fake = os.environ.get("CRIMSON_FAKE_CURSOR")
+        if fake:
+            fx, fy = (float(v) for v in fake.split(","))
+            cx, cy = int(wx + fx * ww), int(wy + fy * wh)
+            cur = (cx, cy)
+        # --- cursor activity
+        if self.last_cursor is not None:
+            d = math.hypot(cx - self.last_cursor[0], cy - self.last_cursor[1])
+            self.speed = self.speed * 0.85 + (d / max(dt, 1e-4)) * 0.15
+            if d > 0.5:
+                self.last_move = now
+        self.last_cursor = (cx, cy)
+
+        # --- gaze target (look EXACTLY at the cursor)
+        ex, ey = wx + ww * 0.5, wy + wh * 0.5
+        D = 0.80 * screen_h
+        ty = max(-self.YAW_MAX, min(self.YAW_MAX, math.atan2(cx - ex, D)))
+        tp = max(-self.PITCH_MAX, min(self.PITCH_MAX, -math.atan2(cy - ey, D)))
+        if now - self.last_move > 3.5:                                  # idle wander
+            if now > self.next_wander:
+                self.wander = (random.uniform(-0.25, 0.25), random.uniform(-0.15, 0.15))
+                self.next_wander = now + random.uniform(1.2, 3.0)
+            ty, tp = self.wander
+        # saccade vs pursuit
+        err = math.hypot(ty - self.goal_y, tp - self.goal_p)
+        if err > 0.045:
+            self.goal_y, self.goal_p = ty, tp
+        else:
+            k = min(1.0, dt * 4.0)
+            self.goal_y += (ty - self.goal_y) * k
+            self.goal_p += (tp - self.goal_p) * k
+        if now > self.next_micro:                                       # micro-saccades
+            a = 0.006 + 0.01 * self.threat
+            self.micro = [random.uniform(-a, a), random.uniform(-a, a)]
+            self.next_micro = now + random.uniform(0.25, 0.9) * (0.5 if self.threat > 0.5 else 1.0)
+        self.yaw, self.vy = spring(self.yaw, self.vy, self.goal_y + self.micro[0], 32.0, dt)
+        self.pitch, self.vp = spring(self.pitch, self.vp, self.goal_p + self.micro[1], 32.0, dt)
+
+        # --- threat (cursor near the pupil)
+        inside = wx <= cx < wx + ww and wy <= cy < wy + wh
+        tt = 0.0
+        if inside:
+            dpx = math.hypot(cx - (wx + pupil_px[0]), cy - (wy + pupil_px[1]))
+            tt = max(0.0, 1.0 - dpx / (0.42 * wh)) ** 0.6
+        tt = min(1.0, tt + min(0.35, self.speed / 12000.0) * (1.0 if inside else 0.3))
+        rate = 7.0 if tt > self.threat else 1.6
+        self.threat += (tt - self.threat) * min(1.0, dt * rate)
+
+        # --- pupil (hippus + threat constriction)
+        hip = 0.035 * math.sin(now * 1.3) + 0.02 * math.sin(now * 2.9 + 1.0) + 0.012 * math.sin(now * 7.1)
+        pt = 1.10 - 0.56 * self.threat + hip
+        if self.blink > 0.6:
+            pt += 0.05
+        prate = 9.0 if pt < self.pupil_scale else 3.0
+        self.pupil_scale += (pt - self.pupil_scale) * min(1.0, dt * prate)
+
+        # --- blink
+        if self.blink_t < 0 and now > self.next_blink:
+            self.blink_t = now
+        if self.blink_t >= 0:
+            e = now - self.blink_t
+            close, hold, opn = 0.075, 0.045, 0.17
+            if e < close:
+                self.blink = (e / close) ** 1.5
+            elif e < close + hold:
+                self.blink = 1.0
+            elif e < close + hold + opn:
+                x = (e - close - hold) / opn
+                self.blink = 1.0 - (1 - (1 - x) ** 3)
+            else:
+                self.blink = 0.0
+                self.blink_t = -1.0
+                if not self.double and random.random() < 0.18:
+                    self.double = True
+                    self.next_blink = now + 0.12
+                else:
+                    self.double = False
+                    self.next_blink = now + random.uniform(2.2, 6.0) * (0.6 if self.threat > 0.5 else 1.0)
+        base_open = 1.0 - 0.20 * self.threat
+        lid_open = max(0.0, min(1.0, base_open * (1.0 - self.blink)))
+
+        # --- glitch
+        if now > self.burst_end and random.random() < dt * (0.12 + 1.6 * self.threat):
+            self.trigger_glitch(now, random.uniform(0.08, 0.35), random.uniform(0.25, 0.75) + 0.3 * self.threat)
+        burst = self.burst_amp if now < self.burst_end else 0.0
+        gt = max(burst, 0.25 * self.threat * (0.5 + 0.5 * math.sin(now * 37.0)))
+        self.glitch += (gt - self.glitch) * min(1.0, dt * 25.0)
+
+        return self.yaw, self.pitch, self.pupil_scale, lid_open, self.threat, self.glitch
+
+
+# --------------------------------------------------------------------------------------
+# Application
+# --------------------------------------------------------------------------------------
+CELL_SIZES = [(5, 8), (6, 9), (7, 11), (8, 12), (10, 15), (12, 18)]
+QUALITY = [0.75, 1.0, 1.5, 2.0]
+
+RED, DIM, RST = "\x1b[38;5;196m", "\x1b[38;5;250m", "\x1b[0m"
+
+
+class App:
+    def __init__(self):
+        os.system("")  # enable ANSI on Windows consoles
+        pygame.init()
+        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
+        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
+        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
+        self.cell_idx = 3
+        cw, ch = CELL_SIZES[self.cell_idx]
+        self.size = (168 * cw, 74 * ch)
+        pygame.display.set_caption("Eye - Crimson")
+        try:
+            pygame.display.set_mode(self.size, pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE, vsync=1)
+        except Exception:
+            pygame.display.set_mode(self.size, pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE)
+        self.hwnd = pygame.display.get_wm_info()["window"]
+        self.fs = Fullscreen(self.hwnd)
+        self.ctx = moderngl.create_context()
+        self.screen_h = user32.GetSystemMetrics(1)
+
+        quad = self.ctx.buffer(np.array([-1, -1, 1, -1, -1, 1, 1, 1], "f4").tobytes())
+        self.p_scene = self.ctx.program(vertex_shader=VERT, fragment_shader=SCENE_FRAG)
+        self.p_cell = self.ctx.program(vertex_shader=VERT, fragment_shader=CELL_FRAG)
+        self.p_final = self.ctx.program(vertex_shader=VERT, fragment_shader=FINAL_FRAG)
+        self.v_scene = self.ctx.vertex_array(self.p_scene, [(quad, "2f", "in_pos")])
+        self.v_cell = self.ctx.vertex_array(self.p_cell, [(quad, "2f", "in_pos")])
+        self.v_final = self.ctx.vertex_array(self.p_final, [(quad, "2f", "in_pos")])
+
+        self.q_idx = 1
+        self.res_key = None
+        self.atlas_key = None
+        self.brain = EyeBrain()
+        self.start = time.perf_counter()
+
+    # ---------------------------------------------------------------- resources
+    def ensure_atlas(self):
+        cw, ch = CELL_SIZES[self.cell_idx]
+        if self.atlas_key == (cw, ch):
+            return
+        atlas, cov, n = build_atlas(cw, ch)
+        self.n_glyphs = n
+        if getattr(self, "atlas_tex", None):
+            self.atlas_tex.release()
+            self.cov_tex.release()
+        self.atlas_tex = self.ctx.texture((atlas.shape[1], atlas.shape[0]), 1, atlas.astype("f4").tobytes(), dtype="f4")
+        self.atlas_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self.atlas_tex.repeat_x = self.atlas_tex.repeat_y = False
+        covtex = np.zeros((2, n, 3), np.float32)
+        covtex[0] = cov[:, 0:3]
+        covtex[1] = cov[:, 3:6]
+        self.cov_tex = self.ctx.texture((n, 2), 3, covtex.tobytes(), dtype="f4")
+        self.cov_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+        self.atlas_key = (cw, ch)
+        self.res_key = None
+
+    def ensure_targets(self, w, h):
+        cw, ch = CELL_SIZES[self.cell_idx]
+        cols, rows = max(32, round(w / cw)), max(16, round(h / ch))
+        q = QUALITY[self.q_idx]
+        sw, sh = max(64, int(w * q)), max(64, int(h * q))
+        key = (w, h, cols, rows, sw, sh)
+        if key == self.res_key:
+            return
+        for name in ("scene_tex", "scene_fbo", "cell_tex", "cell_fbo"):
+            o = getattr(self, name, None)
+            if o:
+                o.release()
+        self.scene_tex = self.ctx.texture((sw, sh), 4, dtype="f2")
+        self.scene_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self.scene_tex.repeat_x = self.scene_tex.repeat_y = False
+        self.scene_fbo = self.ctx.framebuffer([self.scene_tex])
+        self.cell_tex = self.ctx.texture((cols, rows), 4, dtype="f4")
+        self.cell_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self.cell_tex.repeat_x = self.cell_tex.repeat_y = False
+        self.cell_fbo = self.ctx.framebuffer([self.cell_tex])
+        self.grid = (cols, rows)
+        self.scene_size = (sw, sh)
+        self.res_key = key
+        self.print_header()
+
+    def print_header(self):
+        cols, rows = self.grid
+        sys.stdout.write("\r\x1b[2K")
+        print(f"{RED}[ENGINE]{RST} Eye - Crimson :: 3D Spherical Ink ASCII ({cols * rows:,} glyphs)  "
+              f"{DIM}[{cols}x{rows}, scene {self.scene_size[0]}x{self.scene_size[1]}]{RST}")
+        print(f"[SHADER] Gothic 3-Tone Xerox Ramp  |  {self.refresh:.1f} FPS  |  Cursor Hook: ON  "
+              f"{DIM}| GPU: {self.ctx.info.get('GL_RENDERER', '?')}{RST}")
+
+    # ---------------------------------------------------------------- helpers
+    def pupil_screen_px(self, w, h):
+        aspect = w / h
+        R = 1.55
+        px = R * math.sin(self.brain.yaw) * math.cos(self.brain.pitch)
+        py = R * math.sin(self.brain.pitch)
+        u = (px / aspect + 1) * 0.5
+        v = (py + 1) * 0.5
+        return u * w, (1 - v) * h
+
+    # ---------------------------------------------------------------- main loop
+    def run(self):
+        try:
+            self.refresh = float(pygame.display.get_current_refresh_rate() or 60) if hasattr(pygame.display, "get_current_refresh_rate") else 60.0
+        except Exception:
+            self.refresh = 60.0
+        self.ensure_atlas()
+        last = time.perf_counter()
+        hud_t = 0.0
+        fps_acc, fps_n, fps = 0.0, 0, 60.0
+        running = True
+        while running:
+            now = time.perf_counter()
+            dt = min(0.05, max(1e-4, now - last))
+            last = now
+            for e in pygame.event.get():
+                if e.type == pygame.QUIT:
+                    running = False
+                elif e.type == pygame.KEYDOWN:
+                    if e.key == pygame.K_ESCAPE:
+                        if self.fs.on:
+                            self.fs.toggle()
+                        else:
+                            running = False
+                    elif e.key in (pygame.K_F11, pygame.K_f):
+                        self.fs.toggle()
+                    elif e.key == pygame.K_SPACE:
+                        self.brain.trigger_blink(now)
+                    elif e.key == pygame.K_g:
+                        self.brain.trigger_glitch(now, 0.5, 1.0)
+                    elif e.key == pygame.K_LEFTBRACKET:
+                        self.cell_idx = max(0, self.cell_idx - 1)
+                    elif e.key == pygame.K_RIGHTBRACKET:
+                        self.cell_idx = min(len(CELL_SIZES) - 1, self.cell_idx + 1)
+                    elif e.key == pygame.K_q:
+                        self.q_idx = (self.q_idx + 1) % len(QUALITY)
+                elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+                    self.brain.trigger_blink(now)
+
+            wx, wy, w, h = client_rect(self.hwnd)
+            if w < 16 or h < 16:
+                pygame.time.wait(30)
+                continue
+            self.ensure_atlas()
+            self.ensure_targets(w, h)
+
+            cur = cursor_pos()
+            pup = self.pupil_screen_px(w, h)
+            yaw, pitch, pupil, lid, threat, glitch = self.brain.update(
+                now, dt, cur, (wx, wy, w, h), self.screen_h, pup)
+            t = now - self.start
+
+            # 1) scene
+            self.scene_fbo.use()
+            self.ctx.viewport = (0, 0, *self.scene_size)
+            ps = self.p_scene
+            ps["uRes"].value = self.scene_size
+            ps["uTime"].value = t
+            ps["uYaw"].value = yaw
+            ps["uPitch"].value = pitch
+            ps["uPupil"].value = pupil
+            ps["uLid"].value = lid
+            ps["uThreat"].value = threat
+            ps["uGlitch"].value = glitch
+            self.v_scene.render(moderngl.TRIANGLE_STRIP)
+
+            # 2) cells
+            self.cell_fbo.use()
+            self.ctx.viewport = (0, 0, *self.grid)
+            self.scene_tex.use(0)
+            self.cov_tex.use(1)
+            pc = self.p_cell
+            pc["uScene"].value = 0
+            pc["uCov"].value = 1
+            pc["uGrid"].value = self.grid
+            pc["uN"].value = self.n_glyphs
+            pc["uTime"].value = t
+            if "uThreat" in pc:
+                pc["uThreat"].value = threat
+            self.v_cell.render(moderngl.TRIANGLE_STRIP)
+
+            # 3) final
+            self.ctx.screen.use()
+            self.ctx.viewport = (0, 0, w, h)
+            self.cell_tex.use(0)
+            self.atlas_tex.use(1)
+            pf = self.p_final
+            pf["uCells"].value = 0
+            pf["uAtlas"].value = 1
+            pf["uGrid"].value = self.grid
+            pf["uRes"].value = (w, h)
+            pf["uN"].value = self.n_glyphs
+            pf["uTime"].value = t
+            pf["uGlitch"].value = glitch
+            if "uThreat" in pf:
+                pf["uThreat"].value = threat
+            self.v_final.render(moderngl.TRIANGLE_STRIP)
+            snap = os.environ.get("CRIMSON_SNAPSHOT")
+            if snap and t > float(os.environ.get("CRIMSON_SNAP_T", "2.0")):
+                data = self.ctx.screen.read(viewport=(0, 0, w, h), components=3)
+                img = pygame.image.frombuffer(data, (w, h), "RGB")
+                pygame.image.save(pygame.transform.flip(img, False, True), snap)
+                self.scene_fbo.use()
+                sd = self.scene_fbo.read(components=3)
+                simg = pygame.image.frombuffer(sd, self.scene_size, "RGB")
+                pygame.image.save(pygame.transform.flip(simg, False, True), snap.replace(".png", "_scene.png"))
+                running = False
+            pygame.display.flip()
+
+            # HUD
+            fps_acc += dt
+            fps_n += 1
+            if fps_acc > 0.5:
+                fps = fps_n / fps_acc
+                fps_acc, fps_n = 0.0, 0
+                pygame.display.set_caption(f"Eye - Crimson   |   {fps:.0f} FPS")
+            hud_t += dt
+            if hud_t > 0.08:
+                hud_t = 0.0
+                od = f"  {RED}[OVERDRIVE]{RST}" if threat > 0.45 else ""
+                tag = f"{RED}[MOUSE]{RST}" if threat > 0.45 else "[MOUSE]"
+                sys.stdout.write(
+                    f"\r\x1b[2K{tag}  x={cur[0]:04d} y={cur[1]:04d}  |  yaw={yaw:+.2f}  pitch={-pitch:+.2f}"
+                    f"  |  pupil={pupil:.2f}{od}")
+                sys.stdout.flush()
+        print()
+        pygame.quit()
+
+
+if __name__ == "__main__":
+    App().run()
